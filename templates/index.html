@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Th3 Scissors Club</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div><div class="brand">Th3 Scissors Club</div><div class="tagline">A space to connect, chat, and be yourself.</div></div>
+    <button id="devOpen" class="ghost">dev AC</button>
+  </header>
+  <main>
+    <section id="joinPanel" class="panel join-panel">
+      <h1>Welcome to the club 💗</h1>
+      <p class="muted">Join as a guest. No guest account or password needed.</p>
+      <form id="joinForm">
+        <label>Your name<input id="guestName" maxlength="32" required placeholder="Display name"></label>
+        <label>Username<input id="guestUsername" maxlength="24" pattern="[A-Za-z0-9_]+" required placeholder="Choose a unique username"></label>
+        <label>Are you part of WLW? <select id="wlw"><option value="Prefer not to say">Prefer not to say</option><option>Yes</option><option>No</option></select></label>
+        <label>Identity / expression (optional)
+          <select id="identity"><option value="">Prefer not to say</option><option>Masc</option><option>Femme</option><option>Andro</option><option>Bisexual</option><option>Other</option></select>
+        </label>
+        <button class="primary" type="submit">Enter the club</button>
+      </form>
+      <p class="tiny">Masc, Femme, and Andro describe expression; Bisexual describes orientation. You can leave this blank.</p>
+    </section>
+
+    <section id="chatPanel" class="chat-layout hidden">
+      <aside class="panel sidebar">
+        <h2>Guests <span id="onlineCount" class="count">0</span></h2>
+        <p class="muted tiny">Select someone to start a private chat.</p>
+        <div id="guestList" class="guest-list"></div>
+        <div class="legend"><span class="dot"></span> Online now</div>
+      </aside>
+      <section class="panel conversation">
+        <nav class="tabs"><button id="publicTab" class="tab active">Public chat</button><button id="privateTab" class="tab">Private inbox</button></nav>
+        <div id="chatTitle" class="chat-title">Public chat <span>Messages are visible to everyone online.</span></div>
+        <div id="messages" class="messages"></div>
+        <form id="messageForm" class="composer">
+          <input id="messageInput" maxlength="1000" autocomplete="off" placeholder="Write a message..." required>
+          <button class="primary" type="submit">Send</button>
+        </form>
+      </section>
+    </section>
+  </main>
+
+  <dialog id="devDialog" class="modal">
+    <form method="dialog"><button class="close">×</button></form>
+    <h2>dev AC</h2>
+    <div id="devLogin">
+      <p class="muted">Developer access</p>
+      <input id="devPassword" type="password" placeholder="Developer password">
+      <button id="devLoginBtn" class="primary">Sign in</button>
+    </div>
+    <div id="devDashboard" class="hidden"><p>Connected guests</p><div id="devGuestList"></div><button id="devLogout" class="ghost">Sign out</button></div>
+    <p id="devError" class="error"></p>
+  </dialog>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
