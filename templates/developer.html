@@ -1,0 +1,45 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AC/ALI - Private Developer Inbox</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+    <main class="developer-page" id="developerApp"
+          data-token="{{ access_token }}">
+        <section class="developer-card">
+            <h1>✂ AC/ALI</h1>
+            <p>Private Developer Inbox</p>
+
+            <form id="devLoginForm">
+                <label for="devAccessKey">Private Access Key</label>
+                <input id="devAccessKey" type="password"
+                       placeholder="Enter your private access key"
+                       autocomplete="current-password" required>
+                <button type="submit">Unlock Inbox</button>
+                <p id="devLoginMessage" class="error"></p>
+            </form>
+
+            <section id="devDashboard" hidden>
+                <div class="chat-heading">
+                    <h2>Guest Messages</h2>
+                    <button id="devLogout" class="secondary-button" type="button">
+                        Logout
+                    </button>
+                </div>
+
+                <h3>Private Inbox</h3>
+                <div id="devInbox">Loading messages...</div>
+
+                <h3>Connected Guests</h3>
+                <div id="devGuestList">Loading guests...</div>
+            </section>
+        </section>
+    </main>
+
+    <script src="{{ url_for('static', filename='developer.js') }}"></script>
+</body>
+</html>

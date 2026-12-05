@@ -1,82 +1,374 @@
-const socket = io();
-const $ = id => document.getElementById(id);
-let myUsername = "", myName = "", activeMode = "public", activePrivate = "";
-const joinPanel = $("joinPanel"), chatPanel = $("chatPanel"), messages = $("messages");
 
-function showMessage(item, mode) {
-  const div = document.createElement("div");
-  const mine = item.username === myUsername || item.from === myUsername;
-  div.className = "msg" + (mine ? " mine" : "");
-  const author = mode === "private" ? (item.from === myUsername ? "You" : item.from_name) : (item.username === myUsername ? "You" : item.name);
-  const strong = document.createElement("strong"); strong.textContent = author;
-  const p = document.createElement("p"); p.textContent = item.message;
-  const time = document.createElement("time"); time.textContent = new Date(item.time).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"});
-  div.append(strong,p,time); messages.append(div); messages.scrollTop = messages.scrollHeight;
+const socket = io();
+
+const $ = id => document.getElementById(id);
+
+const joinPanel = $("joinPanel");
+const chatPanel = $("chatPanel");
+const joinForm = $("joinForm");
+const usernameInput = $("usernameInput");
+const joinError = $("joinError");
+const myUsernameLabel = $("myUsername");
+const onlineUsersBox = $("onlineUsers");
+const messagesBox = $("messages");
+const messageForm = $("messageForm");
+const messageInput = $("messageInput");
+const chatError = $("chatError");
+const chatSubtitle = $("chatSubtitle");
+const leaveButton = $("leaveButton");
+
+let myUsername = "";
+let activeMode = "public";
+let activePrivate = "";
+let joined = false;
+
+let publicMessages = [];
+let privateMessages = [];
+
+// -------------------------
+// ERROR DISPLAY
+// -------------------------
+
+function showError(message) {
+    chatError.textContent = message || "";
 }
-function setMode(mode, partner="") {
-  activeMode = mode; activePrivate = partner; messages.innerHTML = "";
-  $("publicTab").classList.toggle("active", mode === "public");
-  $("privateTab").classList.toggle("active", mode === "private");
-  $("chatTitle").innerHTML = "";
-  const title = document.createElement("div");
-  title.textContent = mode === "public" ? "Public chat" : "Private chat with @" + partner;
-  const sub = document.createElement("span");
-  sub.textContent = mode === "public" ? "Messages are visible to everyone online." : "Only you and this guest receive these messages.";
-  title.append(sub); $("chatTitle").append(title);
-  $("messageInput").placeholder = mode === "public" ? "Write a public message..." : "Write a private message...";
-  if (mode === "private") socket.emit("get_private_history", {with: partner});
+
+// -------------------------
+// MESSAGE DISPLAY
+// -------------------------
+
+function addMessage(item, mine = false) {
+    const box = document.createElement("div");
+    box.className = "message" + (mine ? " mine" : "");
+
+    const author = document.createElement("strong");
+    author.textContent = item.author || "Guest";
+
+    const message = document.createElement("p");
+    message.textContent = item.message || "";
+
+    const time = document.createElement("small");
+    time.textContent = item.time || "";
+
+    box.append(author, message, time);
+    messagesBox.appendChild(box);
+
+    messagesBox.scrollTop = messagesBox.scrollHeight;
 }
-$("joinForm").addEventListener("submit", e => {
-  e.preventDefault();
-  myName = $("guestName").value.trim(); myUsername = $("guestUsername").value.trim().toLowerCase();
-  socket.emit("join", {name:myName, username:myUsername, wlw:$("wlw").value, identity:$("identity").value});
+
+function addSystemMessage(message) {
+    const element = document.createElement("div");
+    element.className = "system-message";
+    element.textContent = message;
+
+    messagesBox.appendChild(element);
+    messagesBox.scrollTop = messagesBox.scrollHeight;
+}
+
+function clearMessages() {
+    messagesBox.replaceChildren();
+}
+
+// -------------------------
+// PUBLIC CHAT HISTORY
+// -------------------------
+
+function renderPublicMessages() {
+    clearMessages();
+
+    publicMessages.forEach(item => {
+        addMessage(item, item.author === myUsername);
+    });
+}
+
+socket.on("public_history", history => {
+    publicMessages = Array.isArray(history) ? history : [];
+
+    if (activeMode === "public") {
+        renderPublicMessages();
+    }
 });
-socket.on("joined", data => {
-  joinPanel.classList.add("hidden"); chatPanel.classList.remove("hidden");
-  myUsername = data.username; setMode("public");
-  data.history.forEach(m => showMessage(m,"public"));
+
+socket.on("public_message", item => {
+    publicMessages.push(item);
+
+    if (activeMode === "public") {
+        addMessage(item, item.author === myUsername);
+    }
 });
-socket.on("join_error", d => alert(d.message));
-socket.on("presence", data => {
-  const list = $("guestList"); list.innerHTML = "";
-  const guests = data.users.filter(u => u.username !== myUsername);
-  $("onlineCount").textContent = data.users.length;
-  guests.forEach(u => {
-    const b = document.createElement("button"); b.className = "guest";
-    const label = document.createElement("span"); label.textContent = u.name + "  @" + u.username;
-    const dot = document.createElement("span"); dot.className = "dot";
-    b.append(label,dot); b.addEventListener("click", () => {setMode("private",u.username); document.querySelectorAll(".guest").forEach(x=>x.classList.remove("selected")); b.classList.add("selected");});
-    list.append(b);
-  });
+
+socket.on("system_message", data => {
+    if (activeMode === "public") {
+        addSystemMessage(data.message);
+    }
 });
-socket.on("public_message", item => { if(activeMode==="public") showMessage(item,"public"); });
+
+// -------------------------
+// CHAT MODE
+// -------------------------
+
+function setMode(mode) {
+    activeMode = mode;
+
+    clearMessages();
+    showError("");
+
+    document.querySelectorAll(".tab").forEach(button => {
+        button.classList.toggle(
+            "active",
+            button.dataset.mode === mode
+        );
+    });
+
+    if (mode === "public") {
+        activePrivate = "";
+
+        chatSubtitle.textContent =
+            "Everyone can see public messages.";
+
+        renderPublicMessages();
+
+    } else if (mode === "private") {
+
+        chatSubtitle.textContent = activePrivate
+            ? `Private conversation with ${activePrivate}.`
+            : "Choose a guest from the online list to start a private chat.";
+
+        if (activePrivate) {
+            socket.emit("request_private_history", {
+                to: activePrivate
+            });
+        }
+
+    } else if (mode === "developer") {
+
+        activePrivate = "";
+
+        chatSubtitle.textContent =
+            "Send a private message to AC/ALI, the developer.";
+
+        socket.emit("request_developer_history");
+    }
+}
+
+// -------------------------
+// ONLINE USERS
+// -------------------------
+
+function renderOnlineUsers(users) {
+    onlineUsersBox.replaceChildren();
+
+    const otherUsers = (users || []).filter(
+        user => user.username !== myUsername
+    );
+
+    if (!otherUsers.length) {
+        const note = document.createElement("p");
+        note.textContent = "No other guests online.";
+        onlineUsersBox.appendChild(note);
+        return;
+    }
+
+    otherUsers.forEach(user => {
+        const button = document.createElement("button");
+
+        button.className = "online-user";
+        button.textContent = "● " + user.username;
+
+        if (
+            activeMode === "private" &&
+            activePrivate === user.username
+        ) {
+            button.classList.add("selected");
+        }
+
+        button.addEventListener("click", () => {
+            activePrivate = user.username;
+            setMode("private");
+            renderOnlineUsers(users);
+        });
+
+        onlineUsersBox.appendChild(button);
+    });
+}
+
+socket.on("online_users", users => {
+    renderOnlineUsers(users);
+});
+
+// -------------------------
+// JOIN CHAT
+// -------------------------
+
+joinForm.addEventListener("submit", event => {
+    event.preventDefault();
+
+    joinError.textContent = "";
+
+    const username = usernameInput.value.trim();
+
+    if (!username) {
+        joinError.textContent = "Please enter a username.";
+        return;
+    }
+
+    socket.emit("join_chat", {
+        username: username
+    });
+});
+
+socket.on("join_success", data => {
+    myUsername = data.username;
+    joined = true;
+
+    myUsernameLabel.textContent = myUsername;
+
+    joinPanel.hidden = true;
+    chatPanel.hidden = false;
+
+    setMode("public");
+});
+
+socket.on("error_message", data => {
+    const message = data?.message || "Something went wrong.";
+
+    if (!joined) {
+        joinError.textContent = message;
+    } else {
+        showError(message);
+    }
+});
+
+// -------------------------
+// PRIVATE CHAT
+// -------------------------
+
 socket.on("private_message", item => {
-  const other = item.from === myUsername ? item.to : item.from;
-  if(activeMode==="private" && activePrivate===other) showMessage(item,"private");
-  else if(item.to===myUsername) $("privateTab").textContent = "Private inbox •";
+    const belongsToCurrentChat =
+        item.author === activePrivate ||
+        (
+            item.author === myUsername &&
+            item.to === activePrivate
+        );
+
+    if (belongsToCurrentChat) {
+        if (activeMode === "private") {
+            addMessage(item, item.author === myUsername);
+        }
+    }
 });
+
 socket.on("private_history", data => {
-  if(activeMode==="private" && activePrivate===data.with) data.messages.forEach(m=>showMessage(m,"private"));
+    if (
+        activeMode !== "private" ||
+        data.to !== activePrivate
+    ) {
+        return;
+    }
+
+    clearMessages();
+
+    privateMessages = data.messages || [];
+
+    privateMessages.forEach(item => {
+        addMessage(item, item.author === myUsername);
+    });
 });
-socket.on("private_error", d => alert(d.message));
-socket.on("removed", d => {alert(d.message); location.reload();});
-$("messageForm").addEventListener("submit", e => {
-  e.preventDefault(); const message = $("messageInput").value.trim(); if(!message)return;
-  if(activeMode==="public") socket.emit("public_message",{message});
-  else socket.emit("private_message",{to:activePrivate,message});
-  $("messageInput").value = "";
+
+// -------------------------
+// DEVELOPER CHAT
+// -------------------------
+
+socket.on("developer_history", history => {
+    if (activeMode !== "developer") return;
+
+    clearMessages();
+
+    (history || []).forEach(item => {
+        addMessage(item, item.author === myUsername);
+    });
 });
-$("publicTab").addEventListener("click",()=>setMode("public"));
-$("privateTab").addEventListener("click",()=>{const first=$("guestList").querySelector(".guest"); if(first) first.click(); else setMode("private","");});
-$("devOpen").addEventListener("click",()=>{$("devDialog").showModal();});
-$("devLoginBtn").addEventListener("click",async()=>{
-  const r=await fetch("/api/dev-login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password:$("devPassword").value})});
-  if(!r.ok){$("devError").textContent="Incorrect password.";return;}
-  $("devLogin").classList.add("hidden"); $("devDashboard").classList.remove("hidden"); loadDevUsers();
+
+socket.on("developer_message_sent", item => {
+    if (activeMode === "developer") {
+        addMessage(item, true);
+    }
 });
-async function loadDevUsers(){
-  const r=await fetch("/api/dev-users"); if(!r.ok)return; const d=await r.json(); const box=$("devGuestList");box.innerHTML="";
-  d.users.forEach(u=>{const row=document.createElement("p");row.textContent=u.name+" @"+u.username+" ";
-    const btn=document.createElement("button");btn.className="ghost";btn.textContent="Remove";btn.onclick=async()=>{await fetch("/api/dev-remove",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username:u.username})});loadDevUsers();};row.append(btn);box.append(row);});
-}
-$("devLogout").addEventListener("click",async()=>{await fetch("/api/dev-logout",{method:"POST"});$("devDashboard").classList.add("hidden");$("devLogin").classList.remove("hidden");});
+
+socket.on("developer_reply", item => {
+    if (activeMode === "developer") {
+        addMessage(item, false);
+    }
+});
+
+// -------------------------
+// CHAT TABS
+// -------------------------
+
+document.querySelectorAll(".tab").forEach(button => {
+    button.addEventListener("click", () => {
+        setMode(button.dataset.mode);
+    });
+});
+
+// -------------------------
+// SEND MESSAGE
+// -------------------------
+
+messageForm.addEventListener("submit", event => {
+    event.preventDefault();
+
+    const message = messageInput.value.trim();
+
+    if (!message || !joined) return;
+
+    showError("");
+
+    if (activeMode === "public") {
+
+        socket.emit("public_message", {
+            message: message
+        });
+
+    } else if (activeMode === "private") {
+
+        if (!activePrivate) {
+            showError("Choose a guest first.");
+            return;
+        }
+
+        socket.emit("private_message", {
+            to: activePrivate,
+            message: message
+        });
+
+    } else if (activeMode === "developer") {
+
+        socket.emit("developer_message", {
+            message: message
+        });
+    }
+
+    messageInput.value = "";
+    messageInput.focus();
+});
+
+// -------------------------
+// REMOVE NOTICE
+// -------------------------
+
+socket.on("removed", data => {
+    alert(data.message || "You were removed from the chat.");
+    location.reload();
+});
+
+// -------------------------
+// LEAVE CHAT
+// -------------------------
+
+leaveButton.addEventListener("click", () => {
+    if (confirm("Are you sure you want to leave the chat?")) {
+        location.reload();
+    }
+});
+
