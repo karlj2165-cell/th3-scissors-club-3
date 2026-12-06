@@ -1,519 +1,453 @@
 
+import json
 import os
-from datetime import datetime
-from functools import wraps
 from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
 
-from flask import (
-    Flask, render_template, request,
-    jsonify, session, abort
-)
-from flask_socketio import SocketIO, emit, disconnect
 from dotenv import load_dotenv
+from flask import Flask, render_template, request, Response
+from flask_socketio import SocketIO, emit, join_room
 
 load_dotenv()
 
-app = Flask(__name__)
+BASE_DIR = Path(__file__).resolve().parent
+REPORTS_FILE = BASE_DIR / "reports.json"
 
+app = Flask(__name__)
 app.config["SECRET_KEY"] = os.getenv(
     "SECRET_KEY",
-    "change-this-local-secret"
+    "change-this-secret-before-deploying"
 )
 
-app.config["SESSION_COOKIE_HTTPONLY"] = True
-app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-app.config["SESSION_COOKIE_SECURE"] = (
-    os.getenv("COOKIE_SECURE", "false").lower() == "true"
+socketio = SocketIO(
+    app,
+    cors_allowed_origins=None,
+    async_mode="threading"
 )
-
-socketio = SocketIO(app)
-
-DEV_URL_TOKEN = os.getenv("DEV_URL_TOKEN", "")
-DEV_ACCESS_KEY = os.getenv("DEV_ACCESS_KEY", "")
 
 MAX_GUESTS = 5000
 
-# -------------------------
-# CHAT STORAGE
-# -------------------------
-
 users = {}
-sid_to_user = {}
-
+sid_to_username = {}
 public_history = []
 private_history = defaultdict(list)
-developer_history = defaultdict(list)
-
+blocked = defaultdict(set)
+restricted = defaultdict(set)
 blocked_users = set()
 
 
-# -------------------------
-# HELPER FUNCTIONS
-# -------------------------
-
-def clean_username(value):
-    return str(value or "").strip()[:24]
+def now():
+    return datetime.now(timezone.utc).isoformat()
 
 
-def clean_message(value):
-    return str(value or "").strip()[:2000]
+def clean(value, limit=40):
+    return str(value or "").strip()[:limit]
 
 
-def get_time():
-    return datetime.now().strftime("%I:%M %p")
-
-
-def find_online_user(username):
-    wanted = username.lower()
-
-    for name in users:
-        if name.lower() == wanted:
-            return name
-
-    return None
-
-
-def online_users():
+def user_list():
     return [
-        {"username": username, "name": username}
-        for username in users
+        {
+            "username": user["username"],
+            "name": user["name"]
+        }
+        for user in users.values()
     ]
 
 
-def send_online_list():
-    socketio.emit("online_users", online_users())
+def broadcast_presence():
+    socketio.emit("presence", {"users": user_list()})
 
 
-def valid_dev_token(token):
-    return bool(DEV_URL_TOKEN) and token == DEV_URL_TOKEN
+def save_report(report):
+    """Save member reports to a local JSON file."""
+    try:
+        if REPORTS_FILE.exists():
+            try:
+                saved = json.loads(
+                    REPORTS_FILE.read_text(encoding="utf-8")
+                )
+                if not isinstance(saved, list):
+                    saved = []
+            except (json.JSONDecodeError, OSError):
+                saved = []
+        else:
+            saved = []
+
+        saved.append(report)
+
+        REPORTS_FILE.write_text(
+            json.dumps(saved, ensure_ascii=False, indent=2),
+            encoding="utf-8"
+        )
+
+        return True
+
+    except OSError as error:
+        print(f"[REPORT SAVE ERROR] {error}", flush=True)
+        return False
 
 
-def developer_required(function):
-    @wraps(function)
-    def wrapper(token, *args, **kwargs):
-        if not valid_dev_token(token):
-            abort(404)
+# =====================================
+# WEBSITE AND GOOGLE SEO ROUTES
+# =====================================
 
-        if not session.get("is_dev"):
-            return jsonify({
-                "error": "Not authorized. Please log in."
-            }), 401
-
-        return function(token, *args, **kwargs)
-
-    return wrapper
-
-
-# -------------------------
-# PUBLIC WEBSITE
-# -------------------------
-
-@app.route("/")
-def home():
+@app.get("/")
+def index():
     return render_template("index.html")
 
 
-# -------------------------
-# DEVELOPER PRIVATE PAGE
-# -------------------------
+@app.get("/robots.txt")
+def robots():
+    website_url = request.url_root.rstrip("/")
 
-@app.route("/developer-inbox/<token>")
-def developer_page(token):
-    if not valid_dev_token(token):
-        abort(404)
+    content = (
+        "User-agent: *\n"
+        "Allow: /\n"
+        f"Sitemap: {website_url}/sitemap.xml\n"
+    )
 
-    return render_template(
-        "developer.html",
-        access_token=token
+    return Response(
+        content,
+        mimetype="text/plain"
     )
 
 
-@app.post("/api/dev-login/<token>")
-def dev_login(token):
-    if not valid_dev_token(token):
-        abort(404)
+@app.get("/sitemap.xml")
+def sitemap():
+    website_url = request.url_root.rstrip("/")
 
-    if not DEV_ACCESS_KEY:
-        return jsonify({
-            "error": "Developer access key is not configured."
-        }), 500
+    xml_content = f"""<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+    <url>
+        <loc>{website_url}/</loc>
+    </url>
+</urlset>
+"""
 
-    data = request.get_json(silent=True) or {}
-    supplied_key = str(data.get("access_key", ""))
-
-    if supplied_key != DEV_ACCESS_KEY:
-        return jsonify({
-            "error": "Incorrect access key."
-        }), 401
-
-    session.clear()
-    session["is_dev"] = True
-
-    return jsonify({"success": True})
+    return Response(
+        xml_content,
+        mimetype="application/xml"
+    )
 
 
-@app.post("/api/dev-logout/<token>")
-@developer_required
-def dev_logout(token):
-    session.clear()
-    return jsonify({"success": True})
+# =====================================
+# MEMBER JOIN
+# =====================================
 
+@socketio.on("join")
+def on_join(data):
+    data = data or {}
 
-@app.get("/api/dev-status/<token>")
-@developer_required
-def dev_status(token):
-    return jsonify({"is_dev": True})
+    name = clean(data.get("name"), 32)
+    username = clean(data.get("username"), 24).lower()
 
-
-@app.get("/api/dev-users/<token>")
-@developer_required
-def dev_users(token):
-    return jsonify({"users": online_users()})
-
-
-@app.get("/api/dev-inbox/<token>")
-@developer_required
-def dev_inbox(token):
-    conversations = []
-
-    for username, messages in developer_history.items():
-        conversations.append({
-            "username": username,
-            "name": username,
-            "messages": messages
+    if not name or not username or not username.replace("_", "").isalnum():
+        emit("join_error", {
+            "message": "Enter a name and a valid username (letters, numbers, underscore)."
         })
+        return
 
-    conversations.sort(
-        key=lambda item: item["username"].lower()
-    )
+    if username in blocked_users:
+        emit("join_error", {
+            "message": "This username is unavailable. Please contact the club developer."
+        })
+        return
 
-    return jsonify({
-        "conversations": conversations
-    })
+    current_username = sid_to_username.get(request.sid)
 
+    if current_username and current_username != username:
+        users.pop(current_username, None)
+        sid_to_username.pop(request.sid, None)
 
-# -------------------------
-# DEVELOPER REPLY
-# -------------------------
+    if username in users and users[username]["sid"] != request.sid:
+        emit("join_error", {
+            "message": "That username is already in use. Please use your original username or try again later."
+        })
+        return
 
-@app.post("/api/dev-reply/<token>")
-@developer_required
-def dev_reply(token):
-    data = request.get_json(silent=True) or {}
+    if len(users) >= MAX_GUESTS and username not in users:
+        emit("join_error", {
+            "message": "The guest limit has been reached."
+        })
+        return
 
-    username = clean_username(data.get("username"))
-    message = clean_message(data.get("message"))
-
-    if not username or not message:
-        return jsonify({
-            "error": "Username and message are required."
-        }), 400
-
-    item = {
-        "author": "AC/ALI",
-        "message": message,
-        "time": get_time()
+    users[username] = {
+        "username": username,
+        "name": name,
+        "sid": request.sid,
+        "joined": now()
     }
 
-    developer_history[username].append(item)
+    sid_to_username[request.sid] = username
 
-    # Find the guest's current socket connection.
-    actual_username = find_online_user(username)
+    join_room("public")
 
-    if actual_username:
-        guest_sid = users.get(actual_username)
-
-        if guest_sid:
-            socketio.emit(
-                "developer_reply",
-                item,
-                to=guest_sid
-            )
-
-    return jsonify({"success": True})
-
-
-# -------------------------
-# REMOVE GUEST
-# -------------------------
-
-@app.post("/api/dev-remove/<token>")
-@developer_required
-def dev_remove(token):
-    data = request.get_json(silent=True) or {}
-
-    username = clean_username(data.get("username"))
-
-    actual_username = find_online_user(username)
-
-    if actual_username:
-        guest_sid = users.get(actual_username)
-
-        blocked_users.add(actual_username.lower())
-
-        if guest_sid:
-            socketio.emit(
-                "removed",
-                {"message": "You were removed by the developer."},
-                to=guest_sid
-            )
-
-            users.pop(actual_username, None)
-            sid_to_user.pop(guest_sid, None)
-
-            disconnect(guest_sid, namespace="/")
-
-        send_online_list()
-
-    return jsonify({"success": True})
-
-
-# -------------------------
-# GUEST CONNECTION
-# -------------------------
-
-@socketio.on("connect")
-def on_connect():
-    pass
-
-
-@socketio.on("join_chat")
-def join_chat(data):
-    data = data or {}
-
-    username = clean_username(data.get("username"))
-
-    if not username:
-        emit("error_message", {
-            "message": "Please enter a username."
-        })
-        return
-
-    key = username.lower()
-
-    if key in blocked_users:
-        emit("error_message", {
-            "message": "This username is not available."
-        })
-        return
-
-    if find_online_user(username):
-        emit("error_message", {
-            "message": "That username is already in use."
-        })
-        return
-
-    if len(users) >= MAX_GUESTS:
-        emit("error_message", {
-            "message": "The chat is currently full."
-        })
-        return
-
-    users[username] = request.sid
-    sid_to_user[request.sid] = username
-
-    emit("join_success", {
-        "username": username
+    emit("joined", {
+        "username": username,
+        "name": name,
+        "history": public_history[-100:]
     })
 
-    emit("public_history", public_history[-100:])
-
-    emit(
-        "developer_history",
-        developer_history.get(username, [])
-    )
-
-    send_online_list()
-
-    socketio.emit("system_message", {
-        "message": f"{username} joined the chat."
-    })
+    broadcast_presence()
 
 
-# -------------------------
-# PUBLIC MESSAGES
-# -------------------------
+# =====================================
+# PUBLIC CHAT
+# =====================================
 
 @socketio.on("public_message")
-def public_message(data):
-    username = sid_to_user.get(request.sid)
+def on_public_message(data):
+    username = sid_to_username.get(request.sid)
 
     if not username:
         return
 
-    data = data or {}
-    message = clean_message(data.get("message"))
+    message = clean((data or {}).get("message"), 1000)
 
     if not message:
         return
 
     item = {
-        "author": username,
+        "username": username,
+        "name": users[username]["name"],
         "message": message,
-        "time": get_time()
+        "time": now()
     }
 
     public_history.append(item)
+    del public_history[:-200]
 
-    if len(public_history) > 300:
-        del public_history[:-300]
+    socketio.emit(
+        "public_message",
+        item,
+        room="public"
+    )
 
-    socketio.emit("public_message", item)
 
-
-# -------------------------
-# GUEST PRIVATE MESSAGES
-# -------------------------
+# =====================================
+# PRIVATE CHAT
+# =====================================
 
 @socketio.on("private_message")
-def private_message(data):
-    sender = sid_to_user.get(request.sid)
+def on_private_message(data):
+    sender = sid_to_username.get(request.sid)
 
     if not sender:
         return
 
-    data = data or {}
+    recipient = clean((data or {}).get("to"), 24).lower()
+    message = clean((data or {}).get("message"), 1000)
 
-    recipient = clean_username(data.get("to"))
-    message = clean_message(data.get("message"))
-
-    if not recipient or not message:
-        return
-
-    actual_recipient = find_online_user(recipient)
-
-    if not actual_recipient:
-        emit("error_message", {
-            "message": "That guest is not online."
+    if not message or recipient not in users or recipient == sender:
+        emit("private_error", {
+            "message": "That user is unavailable."
         })
         return
 
-    if actual_recipient.lower() == sender.lower():
-        emit("error_message", {
-            "message": "You cannot message yourself."
+    if recipient in blocked[sender] or sender in blocked[recipient]:
+        emit("private_error", {
+            "message": "This private conversation is blocked."
+        })
+        return
+
+    if sender in restricted[recipient]:
+        emit("private_error", {
+            "message": "This user has limited private messages from your account."
         })
         return
 
     item = {
-        "author": sender,
-        "to": actual_recipient,
+        "from": sender,
+        "from_name": users[sender]["name"],
+        "to": recipient,
+        "to_name": users[recipient]["name"],
         "message": message,
-        "time": get_time()
+        "time": now()
     }
 
-    pair = tuple(sorted([
-        sender.lower(),
-        actual_recipient.lower()
-    ]))
+    key = tuple(sorted((sender, recipient)))
 
-    private_history[pair].append(item)
+    private_history[key].append(item)
+    del private_history[key][:-200]
 
-    recipient_sid = users.get(actual_recipient)
+    socketio.emit(
+        "private_message",
+        item,
+        to=users[sender]["sid"]
+    )
 
-    if recipient_sid:
-        socketio.emit(
-            "private_message",
-            item,
-            to=recipient_sid
-        )
-
-    emit("private_message", item)
+    socketio.emit(
+        "private_message",
+        item,
+        to=users[recipient]["sid"]
+    )
 
 
-@socketio.on("request_private_history")
-def request_private_history(data):
-    username = sid_to_user.get(request.sid)
+@socketio.on("get_private_history")
+def on_private_history(data):
+    sender = sid_to_username.get(request.sid)
+    recipient = clean((data or {}).get("with"), 24).lower()
 
-    if not username:
+    if not sender:
         return
 
-    data = data or {}
-
-    recipient = clean_username(data.get("to"))
-
-    if not recipient:
+    if (
+        recipient not in users
+        or recipient in blocked[sender]
+        or sender in blocked[recipient]
+    ):
+        emit("private_history", {
+            "with": recipient,
+            "messages": []
+        })
         return
 
-    pair = tuple(sorted([
-        username.lower(),
-        recipient.lower()
-    ]))
+    key = tuple(sorted((sender, recipient)))
 
     emit("private_history", {
-        "to": recipient,
-        "messages": private_history.get(pair, [])
+        "with": recipient,
+        "messages": private_history[key]
     })
 
 
-# -------------------------
-# GUEST TO DEVELOPER CHAT
-# -------------------------
+# =====================================
+# BLOCK USER
+# =====================================
 
-@socketio.on("developer_message")
-def developer_message(data):
-    username = sid_to_user.get(request.sid)
+@socketio.on("block_user")
+def on_block(data):
+    username = sid_to_username.get(request.sid)
+    target = clean((data or {}).get("username"), 24).lower()
 
-    if not username:
+    if not username or not target or target == username:
+        emit("moderation_result", {
+            "action": "block",
+            "ok": False,
+            "message": "Unable to block that user."
+        })
         return
 
-    data = data or {}
+    blocked[username].add(target)
 
-    message = clean_message(data.get("message"))
+    emit("moderation_result", {
+        "action": "block",
+        "ok": True,
+        "username": target
+    })
 
-    if not message:
+
+# =====================================
+# RESTRICT USER
+# =====================================
+
+@socketio.on("restrict_user")
+def on_restrict(data):
+    username = sid_to_username.get(request.sid)
+    target = clean((data or {}).get("username"), 24).lower()
+
+    if not username or not target or target == username:
+        emit("moderation_result", {
+            "action": "restrict",
+            "ok": False,
+            "message": "Unable to restrict that user."
+        })
         return
 
-    item = {
-        "author": username,
-        "message": message,
-        "time": get_time()
-    }
+    restricted[username].add(target)
 
-    developer_history[username].append(item)
-
-    emit("developer_message_sent", item)
+    emit("moderation_result", {
+        "action": "restrict",
+        "ok": True,
+        "username": target
+    })
 
 
-@socketio.on("request_developer_history")
-def request_developer_history():
-    username = sid_to_user.get(request.sid)
+# =====================================
+# REPORT USER
+# =====================================
 
-    if not username:
-        return
+@socketio.on("report_user")
+def on_report(data):
+    reporter = sid_to_username.get(request.sid)
 
-    emit(
-        "developer_history",
-        developer_history.get(username, [])
+    target = clean(
+        (data or {}).get("username"),
+        24
+    ).lower()
+
+    reason = clean(
+        (data or {}).get("reason"),
+        500
     )
 
+    if not reporter or not target or target == reporter or not reason:
+        emit("moderation_result", {
+            "action": "report",
+            "ok": False,
+            "message": "Choose a user and enter a reason."
+        })
+        return
 
-# -------------------------
+    report = {
+        "id": datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f"),
+        "reporter_username": reporter,
+        "reported_username": target,
+        "reason": reason,
+        "time": now(),
+        "status": "Pending"
+    }
+
+    if not save_report(report):
+        emit("moderation_result", {
+            "action": "report",
+            "ok": False,
+            "message": "The report could not be saved. Please try again."
+        })
+        return
+
+    print(
+        f"[MEMBER REPORT] {report['time']} | "
+        f"from @{reporter} | about @{target} | "
+        f"reason: {reason}",
+        flush=True
+    )
+
+    emit("moderation_result", {
+        "action": "report",
+        "ok": True,
+        "message": "Report submitted and saved. Thank you for helping keep the club safe."
+    })
+
+
+# =====================================
 # DISCONNECT
-# -------------------------
+# =====================================
 
 @socketio.on("disconnect")
 def on_disconnect():
-    username = sid_to_user.pop(request.sid, None)
+    username = sid_to_username.pop(request.sid, None)
 
-    if username:
+    if (
+        username
+        and username in users
+        and users[username]["sid"] == request.sid
+    ):
         users.pop(username, None)
-
-        send_online_list()
-
-        socketio.emit("system_message", {
-            "message": f"{username} left the chat."
-        })
+        broadcast_presence()
 
 
-# -------------------------
-# START SERVER
-# -------------------------
+# =====================================
+# RUN WEBSITE
+# =====================================
 
 if __name__ == "__main__":
+    port = int(os.getenv("PORT", "5000"))
+
     socketio.run(
         app,
         host="0.0.0.0",
-        port=int(os.getenv("PORT", 5000)),
-        debug=False
+        port=port,
+        debug=False,
+        allow_unsafe_werkzeug=True
     )
-
